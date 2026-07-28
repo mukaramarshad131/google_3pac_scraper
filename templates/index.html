@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Upload · {{ app_name }}{% endblock %}
+
+{% block content %}
+<section class="page-intro">
+  <p class="eyebrow">Fletch Law · Local SEO research</p>
+  <h1>Analyse Google Local Pack results</h1>
+  <p class="lead-text">
+    Upload a keyword workbook. The tool auto-detects your keyword column and records
+    whether a Local Pack appears — plus business count and names.
+  </p>
+  {% if provider %}
+    <div class="provider-banner ok">
+      <strong>Data source:</strong> {{ provider.name }}
+      — {{ provider.message }}
+    </div>
+  {% endif %}
+</section>
+
+<section class="layout-grid">
+  <div class="panel">
+    <h2>1. Upload Excel</h2>
+    <p class="panel-sub">.xlsx only · keyword column detected automatically</p>
+
+    <form id="uploadForm" action="{{ url_for('upload.upload_file') }}" method="post" enctype="multipart/form-data">
+      <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Upload Excel file">
+        <input type="file" id="fileInput" name="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+        <i class="bi bi-cloud-arrow-up drop-icon"></i>
+        <strong>Drop your .xlsx here</strong>
+        <span>or click to browse</span>
+        <div id="selectedFile" class="selected-file d-none"></div>
+      </div>
+      <div class="actions mt-3">
+        <button type="submit" id="uploadBtn" class="btn btn-primary" disabled>
+          <i class="bi bi-upload"></i> Upload
+        </button>
+        <button type="button" id="clearFileBtn" class="btn btn-secondary" disabled>Clear</button>
+      </div>
+      <div class="upload-progress d-none mt-3" id="uploadProgressWrap">
+        <div class="progress soft-progress">
+          <div class="progress-bar" id="uploadProgressBar" style="width: 0%"></div>
+        </div>
+        <small id="uploadProgressLabel">Uploading…</small>
+      </div>
+    </form>
+  </div>
+
+  <div class="panel {% if not upload %}is-disabled{% endif %}" id="readyPanel">
+    <h2>2. Start processing</h2>
+    <p class="panel-sub">No column mapping required</p>
+
+    <div id="uploadSummary" class="upload-summary {% if not upload %}d-none{% endif %}">
+      {% if upload %}
+        <div><span>File</span><strong>{{ upload.filename }}</strong></div>
+        <div><span>Rows</span><strong>{{ upload.row_count or upload.preview.row_count }}</strong></div>
+        <div><span>Keyword column</span><strong>{{ upload.detected_column or upload.preview.detected_keyword_column or 'Auto' }}</strong></div>
+      {% endif %}
+    </div>
+
+    <form id="startForm" action="{{ url_for('processing.start_processing') }}" method="post" class="mt-3">
+      <button type="submit" class="btn btn-primary btn-lg w-100" id="startBtn" {% if not upload %}disabled{% endif %}>
+        <i class="bi bi-play-fill"></i> Start Processing
+      </button>
+    </form>
+    <a href="{{ url_for('processing.progress_page') }}" class="btn btn-secondary w-100 mt-2">Open Progress</a>
+  </div>
+</section>
+
+<section class="panel mt-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+      <h2 class="mb-1">Current job</h2>
+      <p class="panel-sub mb-0">Live status snapshot</p>
+    </div>
+    {% set progress = status.progress or {} %}
+    <span class="status-pill" data-status="{{ progress.status }}">{{ progress.status or 'Idle' }}</span>
+  </div>
+  <div class="stats-row">
+    <div><span>Processed</span><strong>{{ progress.processed or 0 }} / {{ progress.total or 0 }}</strong></div>
+    <div><span>Local Packs</span><strong>{{ progress.local_pack_found or 0 }}</strong></div>
+    <div><span>Failures</span><strong>{{ progress.failures or 0 }}</strong></div>
+  </div>
+  {% if checkpoints %}
+    <hr class="soft-rule">
+    <h3 class="h6">Resume checkpoint</h3>
+    <ul class="checkpoint-list">
+      {% for cp in checkpoints[:3] %}
+        <li>
+          <span>{{ cp.job_id[:10] }}… · {{ cp.saved_at or '—' }}</span>
+          <form method="post" action="{{ url_for('processing.resume_processing') }}">
+            <input type="hidden" name="job_id" value="{{ cp.job_id }}">
+            <button class="btn btn-sm btn-secondary" type="submit">Resume</button>
+          </form>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Results · {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set job = status.job %}
+
+<section class="results-topbar panel">
+  <div>
+    <p class="eyebrow mb-1">Completed analysis</p>
+    <h1 class="mb-1">Results</h1>
+    <p class="lead-text mb-0">
+      {% if job %}{{ rows|length }} keywords analysed · {{ progress.local_pack_found or 0 }} Local Packs found{% else %}No active results yet{% endif %}
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn btn-primary btn-lg {% if not job %}disabled{% endif %}" href="{{ url_for('download.download_current') }}">
+      <i class="bi bi-download"></i> Download Excel
+    </a>
+    <a class="btn btn-secondary" href="{{ url_for('upload.index') }}">New upload</a>
+  </div>
+</section>
+
+<section class="stats-row panel mt-3">
+  <div><span>Status</span><strong><span class="status-pill" data-status="{{ progress.status }}">{{ progress.status or 'Idle' }}</span></strong></div>
+  <div><span>Processed</span><strong>{{ progress.processed or 0 }} / {{ progress.total or 0 }}</strong></div>
+  <div><span>Local Pack Yes</span><strong>{{ progress.local_pack_found or 0 }}</strong></div>
+  <div><span>Failures</span><strong>{{ progress.failures or 0 }}</strong></div>
+</section>
+
+<section class="panel mt-3">
+  <div class="table-responsive results-table-wrap">
+    <table class="table results-table" id="resultsTable">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Keyword</th>
+          <th>Local Pack</th>
+          <th>Business Count</th>
+          <th>Business Names</th>
+          <th>Status</th>
+          <th>Error</th>
+          <th>Processed Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+          <tr>
+            <td>{{ row.row }}</td>
+            <td class="kw">{{ row.keyword }}</td>
+            <td>
+              <span class="pack-flag {% if row.local_pack_found == 'Yes' %}yes{% elif row.local_pack_found == 'No' %}no{% endif %}">
+                {{ row.local_pack_found or '—' }}
+              </span>
+            </td>
+            <td>{{ row.business_count if row.business_count != '' else '—' }}</td>
+            <td class="names">{{ row.business_names or '—' }}</td>
+            <td>{{ row.status or '—' }}</td>
+            <td class="err">{{ row.error or '' }}</td>
+            <td>{{ row.processed_time or '—' }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="8" class="empty-note text-center py-4">
+              No results yet. Upload a workbook and start processing.
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

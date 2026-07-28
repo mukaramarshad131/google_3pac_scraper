@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Progress · {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set progress = status.progress or {} %}
+{% set job = status.job %}
+
+<section class="page-intro d-flex flex-wrap justify-content-between align-items-end gap-3">
+  <div>
+    <p class="eyebrow">Live pipeline</p>
+    <h1>Processing</h1>
+    <p class="lead-text mb-0">Each keyword is searched on Google Australia in batches of 15–20 with a short cooldown between batches.</p>
+  </div>
+  <div class="actions">
+    <form method="post" action="{{ url_for('processing.pause_processing') }}" class="d-inline ajax-action" data-action="pause">
+      <button class="btn btn-secondary" type="submit">Pause</button>
+    </form>
+    <form method="post" action="{{ url_for('processing.resume_processing') }}" class="d-inline ajax-action" data-action="resume">
+      <button class="btn btn-secondary" type="submit">Resume</button>
+    </form>
+    <form method="post" action="{{ url_for('processing.cancel_processing') }}" class="d-inline ajax-action" data-action="cancel">
+      <button class="btn btn-danger-soft" type="submit">Cancel</button>
+    </form>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <div class="progress-percent" id="progressPercent">{{ '%.1f'|format(progress.progress_percent or 0) }}%</div>
+    <span class="status-pill" id="jobStatusBadge" data-status="{{ progress.status }}">{{ progress.status or 'Idle' }}</span>
+  </div>
+  <div class="progress soft-progress lg">
+    <div class="progress-bar" id="progressBar" style="width: {{ progress.progress_percent or 0 }}%"></div>
+  </div>
+  <div class="current-keyword mt-3">
+    <span>Current keyword</span>
+    <strong id="currentKeyword">{{ progress.current_keyword or '—' }}</strong>
+    <small>Row <span id="currentRow">{{ progress.current_row or '—' }}</span></small>
+  </div>
+  <p class="batch-note mt-2 mb-0" id="batchMessage">{{ progress.message or '' }}</p>
+</section>
+
+<section class="stats-grid mt-3">
+  <div class="stat"><span>Processed</span><strong id="statProcessed">{{ progress.processed or 0 }}</strong></div>
+  <div class="stat"><span>Remaining</span><strong id="statRemaining">{{ progress.remaining or 0 }}</strong></div>
+  <div class="stat"><span>Total</span><strong id="statTotal">{{ progress.total or 0 }}</strong></div>
+  <div class="stat"><span>Speed</span><strong><span id="statSpeed">{{ '%.2f'|format(progress.average_speed or 0) }}</span>/s</strong></div>
+  <div class="stat"><span>Elapsed</span><strong id="statElapsed">—</strong></div>
+  <div class="stat"><span>ETA</span><strong id="statEta">—</strong></div>
+  <div class="stat"><span>Local Packs</span><strong id="statLocal">{{ progress.local_pack_found or 0 }}</strong></div>
+  <div class="stat"><span>Failures</span><strong id="statFailures">{{ progress.failures or 0 }}</strong></div>
+  <div class="stat"><span>Retries</span><strong id="statRetries">{{ progress.retries or 0 }}</strong></div>
+</section>
+
+<section class="panel mt-4">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h2 class="mb-0">Live logs</h2>
+    <button class="btn btn-sm btn-secondary" id="refreshLogsBtn" type="button">Refresh</button>
+  </div>
+  <div class="log-viewer" id="logViewer">
+    {% for entry in logs %}
+      <div class="log-line level-{{ entry.level|lower }}">
+        <span class="log-time">{{ entry.timestamp[11:19] if entry.timestamp else '' }}</span>
+        <span class="log-level">{{ entry.level }}</span>
+        <span class="log-msg">{{ entry.raw_message }}</span>
+      </div>
+    {% else %}
+      <div class="empty-note">Logs appear when processing starts.</div>
+    {% endfor %}
+  </div>
+  <div class="actions mt-3">
+    <a class="btn btn-primary" href="{{ url_for('processing.results_page') }}">View results</a>
+    <a class="btn btn-secondary" href="{{ url_for('download.download_current') }}">Download Excel</a>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+{% set progress = status.progress or {} %}
+<script>
+  window.GLPA = window.GLPA || {};
+  window.GLPA.pollInterval = {{ poll_interval|int }};
+  window.GLPA.progressUrl = "{{ url_for('api.progress') }}";
+  window.GLPA.logsUrl = "{{ url_for('api.logs') }}";
+  window.GLPA.resultsUrl = "{{ url_for('processing.results_page') }}";
+  window.GLPA.initialEta = {{ progress.estimated_remaining_seconds if progress.estimated_remaining_seconds is not none else 'null' }};
+</script>
+<script src="{{ url_for('static', filename='js/progress.js') }}"></script>
+{% endblock %}
