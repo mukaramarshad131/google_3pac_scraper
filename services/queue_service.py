@@ -17,6 +17,7 @@ from services.logging_service import get_logger
 from services.pipeline.browser_pool import BrowserPool
 from services.pipeline.models import KeywordResult
 from services.pipeline.orchestrator import PipelineOrchestrator
+from services.pipeline.thread_local_browser_pool import ThreadLocalBrowserPool
 from services.playwright_service import PlaywrightService
 from services.progress_service import ProgressService
 from services.result_validator import validate_row_dict
@@ -123,7 +124,12 @@ class QueueService:
         self.progress = progress_service or ProgressService()
         self.checkpoints = checkpoint_service or CheckpointService()
         self.search = search_provider or build_search_provider(self.playwright)
-        self.browser_pool = BrowserPool(self.search)
+        if Config.WORKER_COUNT > 1:
+            self.browser_pool: BrowserPool | ThreadLocalBrowserPool = (
+                ThreadLocalBrowserPool()
+            )
+        else:
+            self.browser_pool = BrowserPool(self.search)
 
         self._lock = threading.RLock()
         self._job: Job | None = None

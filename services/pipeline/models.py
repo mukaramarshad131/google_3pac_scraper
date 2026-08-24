@@ -15,6 +15,7 @@ class KeywordJob:
 
     excel_row: int
     keyword: str
+    locality: str = ""
     attempts: int = 0
     state: str = TaskState.PENDING.value
 

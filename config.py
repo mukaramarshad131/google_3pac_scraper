@@ -38,8 +38,9 @@ class Config:
     # Flask
     SECRET_KEY: str = os.getenv("SECRET_KEY", "change-me-in-production")
     DEBUG: bool = _bool(os.getenv("DEBUG"), False)
-    HOST: str = os.getenv("HOST", "0.0.0.0")
+    HOST: str = os.getenv("HOST", "127.0.0.1")
     PORT: int = _int(os.getenv("PORT"), 5000)
+    OPEN_BROWSER: bool = _bool(os.getenv("OPEN_BROWSER"), True)
 
     # Paths
     BASE_DIR: Path = BASE_DIR
@@ -57,9 +58,8 @@ class Config:
     ALLOWED_EXTENSIONS: set[str] = {"xlsx"}
 
     # Processing / pipeline
-    # Playwright: keep WORKER_COUNT=1 (sync API is single-thread bound).
-    # API providers (serpapi/places): raise WORKER_COUNT for parallel HTTP.
-    WORKER_COUNT: int = _int(os.getenv("WORKER_COUNT"), 1)
+    # Playwright: each worker thread owns its own browser (see ThreadLocalBrowserPool).
+    WORKER_COUNT: int = _int(os.getenv("WORKER_COUNT"), 5)
     BATCH_SIZE: int = _int(os.getenv("BATCH_SIZE"), 50)
     # How many keywords the producer enqueues per fill cycle
     PRODUCER_BATCH_SIZE: int = _int(os.getenv("PRODUCER_BATCH_SIZE"), 100)
@@ -67,7 +67,7 @@ class Config:
     JOB_QUEUE_MAXSIZE: int = _int(os.getenv("JOB_QUEUE_MAXSIZE"), 200)
     RESULT_QUEUE_MAXSIZE: int = _int(os.getenv("RESULT_QUEUE_MAXSIZE"), 200)
     # Excel writer flushes this many rows before considering a save
-    EXCEL_WRITE_BATCH_SIZE: int = _int(os.getenv("EXCEL_WRITE_BATCH_SIZE"), 10)
+    EXCEL_WRITE_BATCH_SIZE: int = _int(os.getenv("EXCEL_WRITE_BATCH_SIZE"), 1)
     # Persist workbook at most this often (seconds) when dirty
     EXCEL_SAVE_INTERVAL_SECONDS: float = _float(
         os.getenv("EXCEL_SAVE_INTERVAL_SECONDS"), 5.0
@@ -77,46 +77,91 @@ class Config:
     CHECKPOINT_SLIM: bool = _bool(os.getenv("CHECKPOINT_SLIM"), True)
     # Pages in the shared browser (Playwright sync uses 1; reserved for future async)
     BROWSER_PAGE_POOL_SIZE: int = _int(os.getenv("BROWSER_PAGE_POOL_SIZE"), 1)
-    MAX_RETRIES: int = _int(os.getenv("MAX_RETRIES"), 0)
-    RETRY_DELAY_SECONDS: float = _float(os.getenv("RETRY_DELAY_SECONDS"), 0.5)
-    # Minimal pacing — one keyword at a time; avoid artificial multi-second sleeps
-    REQUEST_DELAY_SECONDS: float = _float(os.getenv("REQUEST_DELAY_SECONDS"), 0.25)
-    DELAY_JITTER_RATIO: float = _float(os.getenv("DELAY_JITTER_RATIO"), 0.2)
-    CAPTCHA_BACKOFF_SECONDS: float = _float(os.getenv("CAPTCHA_BACKOFF_SECONDS"), 10.0)
-    # Soft batch pause (0 = disabled for maximum throughput)
-    BATCH_KEYWORDS_MIN: int = _int(os.getenv("BATCH_KEYWORDS_MIN"), 40)
-    BATCH_KEYWORDS_MAX: int = _int(os.getenv("BATCH_KEYWORDS_MAX"), 50)
+    MAX_RETRIES: int = _int(os.getenv("MAX_RETRIES"), 2)
+    RETRY_DELAY_SECONDS: float = _float(os.getenv("RETRY_DELAY_SECONDS"), 10.0)
+    # Conservative browser pacing. Use API providers for high volume.
+    REQUEST_DELAY_SECONDS: float = _float(os.getenv("REQUEST_DELAY_SECONDS"), 8.0)
+    DELAY_JITTER_RATIO: float = _float(os.getenv("DELAY_JITTER_RATIO"), 0.65)
+    CAPTCHA_BACKOFF_SECONDS: float = _float(os.getenv("CAPTCHA_BACKOFF_SECONDS"), 60.0)
+    CAPTCHA_BACKOFF_MULTIPLIER_MAX: int = _int(
+        os.getenv("CAPTCHA_BACKOFF_MULTIPLIER_MAX"), 4
+    )
+    CAPTCHA_STOP_AFTER_STREAK: int = _int(os.getenv("CAPTCHA_STOP_AFTER_STREAK"), 50)
+    # 100% free automatic CAPTCHA handling (browser automation — no API keys).
+    CAPTCHA_AUTO_SOLVE: bool = _bool(os.getenv("CAPTCHA_AUTO_SOLVE"), True)
+    CAPTCHA_SOLVER: str = os.getenv("CAPTCHA_SOLVER", "free")
+    CAPTCHA_SOLVE_TIMEOUT_SECONDS: float = _float(
+        os.getenv("CAPTCHA_SOLVE_TIMEOUT_SECONDS"), 40.0
+    )
+    CAPTCHA_SOLVE_POLL_SECONDS: float = _float(
+        os.getenv("CAPTCHA_SOLVE_POLL_SECONDS"), 2.0
+    )
+    # Optional manual fallback if automation cannot clear the block.
+    CAPTCHA_MANUAL_WAIT: bool = _bool(os.getenv("CAPTCHA_MANUAL_WAIT"), False)
+    CAPTCHA_MANUAL_WAIT_SECONDS: float = _float(
+        os.getenv("CAPTCHA_MANUAL_WAIT_SECONDS"), 40.0
+    )
+    # Automated cooldowns after successful keyword processing.
+    COOLDOWN_SHORT_AFTER: int = _int(os.getenv("COOLDOWN_SHORT_AFTER"), 20)
+    COOLDOWN_SHORT_SECONDS: float = _float(os.getenv("COOLDOWN_SHORT_SECONDS"), 10.0)
+    COOLDOWN_LONG_AFTER: int = _int(os.getenv("COOLDOWN_LONG_AFTER"), 100)
+    COOLDOWN_LONG_SECONDS_MIN: float = _float(
+        os.getenv("COOLDOWN_LONG_SECONDS_MIN"), 120.0
+    )
+    COOLDOWN_LONG_SECONDS_MAX: float = _float(
+        os.getenv("COOLDOWN_LONG_SECONDS_MAX"), 180.0
+    )
+    # Legacy alias — midpoint of long cooldown range
+    COOLDOWN_LONG_SECONDS: float = _float(
+        os.getenv("COOLDOWN_LONG_SECONDS"),
+        (120.0 + 180.0) / 2,
+    )
+    # Legacy batch cooldown options (randomized pause after each batch).
+    BATCH_KEYWORDS_MIN: int = _int(os.getenv("BATCH_KEYWORDS_MIN"), 8)
+    BATCH_KEYWORDS_MAX: int = _int(os.getenv("BATCH_KEYWORDS_MAX"), 12)
     BATCH_COOLDOWN_MIN_SECONDS: float = _float(
-        os.getenv("BATCH_COOLDOWN_MIN_SECONDS"), 0.0
+        os.getenv("BATCH_COOLDOWN_MIN_SECONDS"), 300.0
     )
     BATCH_COOLDOWN_MAX_SECONDS: float = _float(
-        os.getenv("BATCH_COOLDOWN_MAX_SECONDS"), 0.0
+        os.getenv("BATCH_COOLDOWN_MAX_SECONDS"), 900.0
     )
-    BATCH_RECYCLE_BROWSER: bool = _bool(os.getenv("BATCH_RECYCLE_BROWSER"), False)
-    BATCH_RECYCLE_EVERY_N: int = _int(os.getenv("BATCH_RECYCLE_EVERY_N"), 0)
+    BATCH_RECYCLE_BROWSER: bool = _bool(os.getenv("BATCH_RECYCLE_BROWSER"), True)
+    BATCH_RECYCLE_EVERY_N: int = _int(os.getenv("BATCH_RECYCLE_EVERY_N"), 2)
     FINAL_RETRY_PASS: bool = _bool(os.getenv("FINAL_RETRY_PASS"), True)
-    HUMAN_LIKE_SEARCH: bool = _bool(os.getenv("HUMAN_LIKE_SEARCH"), False)
-    HUMAN_LIKE_EVERY_N: int = _int(os.getenv("HUMAN_LIKE_EVERY_N"), 20)
+    HUMAN_LIKE_SEARCH: bool = _bool(os.getenv("HUMAN_LIKE_SEARCH"), True)
+    HUMAN_LIKE_EVERY_N: int = _int(os.getenv("HUMAN_LIKE_EVERY_N"), 1)
     # Require extracted business names for Local Pack "Yes" (accuracy)
     REQUIRE_PACK_NAMES: bool = _bool(os.getenv("REQUIRE_PACK_NAMES"), True)
     # Appended to locality cells so "Sydney" → "Sydney Family Lawyer"
     KEYWORD_SUFFIX: str = os.getenv("KEYWORD_SUFFIX", "Family Lawyer")
+    # keyword = derive uule from suburb in keyword | pool = rotate env list | hybrid
+    LOCATION_MODE: str = os.getenv("LOCATION_MODE", "keyword")
+    # Fallback chain when Playwright fails: selenium,http (comma-separated)
+    BROWSER_FALLBACK_ORDER: str = os.getenv("BROWSER_FALLBACK_ORDER", "http")
     # Google uule location string for Local Pack geo bias (Sydney AU)
     GOOGLE_UULE_LOCATION: str = os.getenv(
         "GOOGLE_UULE_LOCATION", "Sydney,New South Wales,Australia"
     )
+    GOOGLE_UULE_LOCATIONS: tuple[str, ...] = tuple(
+        item.strip()
+        for item in os.getenv("GOOGLE_UULE_LOCATIONS", "").split("|")
+        if item.strip()
+    )
 
-    # Data provider — default Playwright (no API keys required)
-    # playwright | auto | serpapi | places
+    # Data provider — 100% free browser scraping only (no paid/trial APIs).
+    FREE_ONLY_MODE: bool = _bool(os.getenv("FREE_ONLY_MODE"), True)
+    # playwright | auto | serpapi | places | serper
     SCRAPE_PROVIDER: str = os.getenv("SCRAPE_PROVIDER", "playwright")
     SERPAPI_KEY: str = os.getenv("SERPAPI_KEY", "")
     SERPAPI_LOCATION: str = os.getenv(
         "SERPAPI_LOCATION", "Sydney, New South Wales, Australia"
     )
     GOOGLE_PLACES_API_KEY: str = os.getenv("GOOGLE_PLACES_API_KEY", "")
+    # Serper.dev — 2,500 free queries on signup (no card), no CAPTCHA
+    SERPER_API_KEY: str = os.getenv("SERPER_API_KEY", "")
 
-    # Playwright — only used when SCRAPE_PROVIDER=playwright (or auto with no API keys)
-    PLAYWRIGHT_HEADLESS: bool = _bool(os.getenv("PLAYWRIGHT_HEADLESS"), True)
+    # Playwright — visible browsers for manual CAPTCHA solving
+    PLAYWRIGHT_HEADLESS: bool = _bool(os.getenv("PLAYWRIGHT_HEADLESS"), False)
     PLAYWRIGHT_TIMEOUT_MS: int = _int(os.getenv("PLAYWRIGHT_TIMEOUT_MS"), 35000)
     PLAYWRIGHT_NAVIGATION_TIMEOUT_MS: int = _int(
         os.getenv("PLAYWRIGHT_NAVIGATION_TIMEOUT_MS"), 50000
@@ -132,6 +177,9 @@ class Config:
     GEO_LATITUDE: float = _float(os.getenv("GEO_LATITUDE"), -33.8945)
     GEO_LONGITUDE: float = _float(os.getenv("GEO_LONGITUDE"), 151.1636)
     GEO_ACCURACY: float = _float(os.getenv("GEO_ACCURACY"), 100.0)
+    GEO_RANDOM_JITTER_METERS: float = _float(
+        os.getenv("GEO_RANDOM_JITTER_METERS"), 2500.0
+    )
     TIMEZONE_ID: str = os.getenv("TIMEZONE_ID", "Australia/Sydney")
     USER_AGENT: str = os.getenv(
         "USER_AGENT",
@@ -141,6 +189,11 @@ class Config:
             "Chrome/131.0.0.0 Safari/537.36"
         ),
     )
+
+    # Stealth HTTP (curl_cffi) — TLS fingerprint + session for CAPTCHA avoidance
+    HTTP_IMPERSONATE: str = os.getenv("HTTP_IMPERSONATE", "chrome131")
+    HTTP_WARMUP_GOOGLE: bool = _bool(os.getenv("HTTP_WARMUP_GOOGLE"), True)
+    HTTP_DEFAULT_TIMEOUT: float = _float(os.getenv("HTTP_DEFAULT_TIMEOUT"), 30.0)
 
     # Excel — auto-detect candidates for legal / geo keyword sheets
     DEFAULT_KEYWORD_COLUMN_CANDIDATES: tuple[str, ...] = (

@@ -30,6 +30,7 @@ from config import Config
 from services.excel_service import ExcelService, KeywordRow
 from services.logging_service import get_logger
 from services.pipeline.browser_pool import BrowserPool
+from services.pipeline.thread_local_browser_pool import ThreadLocalBrowserPool
 from services.pipeline.excel_writer import ExcelWriterWorker
 from services.pipeline.models import (
     KeywordJob,
@@ -78,7 +79,11 @@ class PipelineOrchestrator:
         self._writer: ExcelWriterWorker | None = None
         self._failed_for_retry: list[KeywordJob] = []
         self._failed_lock = threading.Lock()
+        self._cooldown_lock = threading.Lock()
         self._batches_completed = 0
+        self._successful_keywords = 0
+        self._captcha_streak = 0
+        self._captcha_safety_stop = False
 
     def run(
         self,
@@ -91,11 +96,11 @@ class PipelineOrchestrator:
     ) -> None:
         """Blocking entry — called from the job worker thread."""
         workers = max(1, worker_count)
-        provider_name = type(self.browser_pool.provider).__name__.lower()
-        if "playwright" in provider_name:
-            workers = 1
 
         self._failed_for_retry.clear()
+        self._successful_keywords = int(
+            self.progress.snapshot().get("local_pack_found") or 0
+        )
         self._writer = ExcelWriterWorker(
             self.excel,
             self._result_queue,
@@ -123,7 +128,11 @@ class PipelineOrchestrator:
                 jobs=None,
                 inline_browser_worker=use_inline,
             )
-            if Config.FINAL_RETRY_PASS and not self._is_cancelled():
+            if (
+                Config.FINAL_RETRY_PASS
+                and not self._is_cancelled()
+                and not self._captcha_safety_stop
+            ):
                 retry_jobs = list(self._failed_for_retry)
                 self._failed_for_retry.clear()
                 if retry_jobs:
@@ -156,9 +165,16 @@ class PipelineOrchestrator:
             )
 
     def _requires_inline_browser_worker(self, workers: int) -> bool:
-        """Playwright sync API cannot be used from a different OS thread than start()."""
-        name = type(self.browser_pool.provider).__name__.lower()
-        return workers == 1 and "playwright" in name
+        """Playwright sync API needs start+search on same thread unless thread-local pool."""
+        if isinstance(self.browser_pool, ThreadLocalBrowserPool):
+            return False
+        provider = getattr(self.browser_pool, "provider", None)
+        if workers != 1:
+            return False
+        if getattr(provider, "requires_inline_worker", False):
+            return True
+        name = type(provider).__name__.lower()
+        return "playwright" in name
 
     def _run_pass(
         self,
@@ -225,7 +241,7 @@ class PipelineOrchestrator:
         try:
             if jobs is not None:
                     for job in jobs:
-                        if self._is_cancelled():
+                        if self._is_cancelled() or self._captcha_safety_stop:
                             break
                         self._wait_if_paused()
                         job.keyword = build_search_query(job.keyword)
@@ -234,7 +250,7 @@ class PipelineOrchestrator:
             else:
                 pending_skip = set(skip_rows)
                 cursor = 1
-                while not self._is_cancelled():
+                while not self._is_cancelled() and not self._captcha_safety_stop:
                     self._wait_if_paused()
                     chunk, cursor = self._stream_chunk(
                         output_path=output_path,
@@ -246,14 +262,25 @@ class PipelineOrchestrator:
                     if not chunk:
                         break
                     for row in chunk:
-                        if self._is_cancelled():
+                        if self._is_cancelled() or self._captcha_safety_stop:
                             break
                         self._wait_if_paused()
                         query = build_search_query(row.keyword)
                         self._put_job(
-                            KeywordJob(excel_row=row.excel_row, keyword=query)
+                            KeywordJob(
+                                excel_row=row.excel_row,
+                                keyword=query,
+                                locality=row.keyword.strip(),
+                            )
                         )
                         enqueued += 1
+                        if enqueued == 1:
+                            logger.info(
+                                "First keyword queued: row %s → '%s' (locality='%s')",
+                                row.excel_row,
+                                query,
+                                row.keyword.strip(),
+                            )
             logger.info("Producer finished — enqueued %s keywords.", enqueued)
         except Exception as exc:  # noqa: BLE001
             error_logger.error("Producer crashed: %s", exc, exc_info=True)
@@ -286,6 +313,8 @@ class PipelineOrchestrator:
 
     def _worker(self, worker_id: int) -> None:
         logger.info("Pipeline worker %s started.", worker_id)
+        if isinstance(self.browser_pool, ThreadLocalBrowserPool):
+            self.browser_pool.bind_worker(worker_id)
         batch_count = 0
         batch_target = self._next_batch_size()
         if worker_id == 0:
@@ -300,7 +329,19 @@ class PipelineOrchestrator:
                     break
                 assert isinstance(item, KeywordJob)
                 result = self._process_job(item)
+                with self._cooldown_lock:
+                    if result.state == TaskState.COMPLETED.value:
+                        self._successful_keywords += 1
+                        success_count = self._successful_keywords
+                    else:
+                        success_count = self._successful_keywords
+                if result.state == TaskState.COMPLETED.value:
+                    self._apply_success_cooldown(success_count)
+                self._record_progress(result)
                 self._put_result(result)
+                if self._captcha_safety_stop:
+                    logger.warning("CAPTCHA safety stop triggered; ending current pass.")
+                    break
                 batch_count += 1
                 if worker_id == 0:
                     self.progress.set_batch(batch_count, batch_target)
@@ -321,7 +362,7 @@ class PipelineOrchestrator:
         logger.info("Pipeline worker %s stopped.", worker_id)
 
     def _put_job(self, job: Any) -> None:
-        while not self._is_cancelled():
+        while not self._is_cancelled() and not self._captcha_safety_stop:
             try:
                 self._job_queue.put(job, timeout=0.5)
                 return
@@ -367,7 +408,7 @@ class PipelineOrchestrator:
             )
 
         try:
-            search = self.browser_pool.search(job.keyword)
+            search = self.browser_pool.search(job.keyword, locality=job.locality)
         except Exception as exc:  # noqa: BLE001
             error_logger.error(
                 "Search failed row %s (%s): %s",
@@ -392,12 +433,61 @@ class PipelineOrchestrator:
             search.captcha
             or (search.error and CAPTCHA_ERROR_PREFIX in (search.error or ""))
         )
+        if not is_captcha:
+            self._captcha_streak = 0
         if search.attempts > 1:
             self.progress.record_retry()
 
         if search.error or search.parse_result is None:
             if is_captcha:
+                if Config.CAPTCHA_AUTO_SOLVE:
+                    self.progress.set_message(
+                        f"CAPTCHA on row {job.excel_row} — auto-solving…"
+                    )
+                elif Config.CAPTCHA_MANUAL_WAIT:
+                    self.progress.set_message(
+                        f"CAPTCHA on row {job.excel_row} — solve in browser, will retry later."
+                    )
+                    with self._failed_lock:
+                        self._failed_for_retry.append(job)
+                    return KeywordResult(
+                        excel_row=job.excel_row,
+                        keyword=job.keyword,
+                        state=TaskState.FAILED.value,
+                        local_pack_found="No",
+                        business_count=0,
+                        business_names="N/A",
+                        error=search.error or "CAPTCHA — queued for retry",
+                        attempts=search.attempts,
+                        captcha=True,
+                    )
                 self._handle_captcha_backoff()
+                if self._captcha_streak >= Config.CAPTCHA_STOP_AFTER_STREAK:
+                    self._captcha_safety_stop = True
+                    self._pause_event.clear()
+                    error_logger.warning(
+                        "Stopping pass after %s consecutive CAPTCHA pages.",
+                        self._captcha_streak,
+                    )
+                    self.progress.set_message(
+                        "Paused by safety guard after repeated CAPTCHA pages."
+                    )
+                    with self._failed_lock:
+                        self._failed_for_retry.append(job)
+                    return KeywordResult(
+                        excel_row=job.excel_row,
+                        keyword=job.keyword,
+                        state=TaskState.FAILED.value,
+                        local_pack_found="No",
+                        business_count=0,
+                        business_names="N/A",
+                        error=(
+                            search.error
+                            or "Stopped after repeated Google CAPTCHA pages"
+                        ),
+                        attempts=search.attempts,
+                        captcha=True,
+                    )
             with self._failed_lock:
                 self._failed_for_retry.append(job)
             return KeywordResult(
@@ -441,22 +531,36 @@ class PipelineOrchestrator:
         )
 
     def _handle_captcha_backoff(self) -> None:
-        wait_s = min(45.0, Config.CAPTCHA_BACKOFF_SECONDS)
+        self._captcha_streak += 1
+        max_multiplier = max(1, Config.CAPTCHA_BACKOFF_MULTIPLIER_MAX)
+        wait_s = Config.CAPTCHA_BACKOFF_SECONDS * min(
+            self._captcha_streak,
+            max_multiplier,
+        )
         logger.warning("CAPTCHA — backing off %.1fs then continuing.", wait_s)
         self.progress.set_message(f"CAPTCHA backoff {wait_s:.0f}s…")
         self._interruptible_sleep(wait_s)
         # Always recycle after CAPTCHA — sticky challenge cookies poison the session
         try:
-            self.browser_pool.recycle()
+            self.browser_pool.recycle(clear_storage=True)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Browser recycle after CAPTCHA failed: %s", exc)
         self.progress.set_message(None)
 
-    def _handle_written(self, result: KeywordResult) -> None:
+    def _record_progress(self, result: KeywordResult) -> None:
+        """Update live counters immediately (do not wait for Excel batch flush)."""
         if result.state == TaskState.COMPLETED.value:
             self.progress.record_success(
                 local_pack_found=(result.local_pack_found == "Yes")
             )
+        elif result.state == TaskState.SKIPPED.value:
+            self.progress.record_skip()
+        elif result.state in {TaskState.FAILED.value, TaskState.RETRYING.value}:
+            if result.state == TaskState.FAILED.value:
+                self.progress.record_failure()
+
+    def _handle_written(self, result: KeywordResult) -> None:
+        if result.state == TaskState.COMPLETED.value:
             logger.info(
                 "Completed row %s: local_pack=%s count=%s",
                 result.excel_row,
@@ -464,9 +568,8 @@ class PipelineOrchestrator:
                 result.business_count,
             )
         elif result.state == TaskState.SKIPPED.value:
-            self.progress.record_skip()
+            logger.info("Skipped row %s", result.excel_row)
         else:
-            self.progress.record_failure()
             logger.warning("Failed row %s: %s", result.excel_row, result.error)
         if self._on_result_committed:
             self._on_result_committed(result)
@@ -476,7 +579,19 @@ class PipelineOrchestrator:
         hi = max(lo, max(Config.BATCH_KEYWORDS_MIN, Config.BATCH_KEYWORDS_MAX))
         return random.randint(lo, hi)
 
+    def _keyword_cooldown(self, seconds: float, message: str) -> None:
+        if seconds <= 0:
+            return
+        logger.info("Automatic keyword cooldown: %s for %.1fs.", message, seconds)
+        self.progress.set_message(message)
+        self.progress.set_current(message, None)
+        self._interruptible_sleep(seconds)
+        self.progress.set_message(None)
+        logger.info("Automatic cooldown finished.")
+
     def _batch_cooldown(self, batch_count: int) -> None:
+        if Config.BATCH_COOLDOWN_MAX_SECONDS <= 0:
+            return
         lo = min(Config.BATCH_COOLDOWN_MIN_SECONDS, Config.BATCH_COOLDOWN_MAX_SECONDS)
         hi = max(Config.BATCH_COOLDOWN_MIN_SECONDS, Config.BATCH_COOLDOWN_MAX_SECONDS)
         wait_s = random.uniform(lo, hi)
@@ -492,7 +607,7 @@ class PipelineOrchestrator:
         self.progress.set_current(f"Cooling down {wait_s:.0f}s…", None)
 
         should_recycle = Config.BATCH_RECYCLE_BROWSER
-        every_n = max(0, Config.BATCH_RECYCLE_EVERY_N)
+        every_n = max(1, Config.BATCH_RECYCLE_EVERY_N)
         if every_n and self._batches_completed % every_n == 0:
             should_recycle = True
         if should_recycle:
@@ -505,9 +620,33 @@ class PipelineOrchestrator:
         self.progress.set_message(None)
         logger.info("Cooldown finished — next keyword batch.")
 
+    def _apply_success_cooldown(self, success_count: int) -> None:
+        if (
+            Config.COOLDOWN_LONG_AFTER > 0
+            and success_count > 0
+            and success_count % Config.COOLDOWN_LONG_AFTER == 0
+        ):
+            wait_s = random.uniform(
+                Config.COOLDOWN_LONG_SECONDS_MIN,
+                Config.COOLDOWN_LONG_SECONDS_MAX,
+            )
+            self._keyword_cooldown(
+                wait_s,
+                f"Cooldown after {Config.COOLDOWN_LONG_AFTER} successful keywords",
+            )
+        elif (
+            Config.COOLDOWN_SHORT_AFTER > 0
+            and success_count > 0
+            and success_count % Config.COOLDOWN_SHORT_AFTER == 0
+        ):
+            self._keyword_cooldown(
+                Config.COOLDOWN_SHORT_SECONDS,
+                f"Cooldown after {Config.COOLDOWN_SHORT_AFTER} successful keywords",
+            )
+
     def _wait_if_paused(self) -> None:
         while not self._pause_event.is_set():
-            if self._is_cancelled():
+            if self._is_cancelled() or self._captcha_safety_stop:
                 return
             self._pause_event.wait(timeout=0.2)
 

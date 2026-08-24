@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import random
 import threading
 import time
@@ -11,29 +10,28 @@ from typing import Any
 from urllib.parse import urlencode
 
 from config import Config
+from services.captcha_solver import CaptchaSolver, FreeCaptchaSolver
 from services.logging_service import get_logger
 from services.parser_service import LocalPackParseResult, ParserService
-from services.stealth import STEALTH_INIT_SCRIPT, delay_with_jitter, human_pause
+from services.stealth import (
+    STEALTH_INIT_SCRIPT,
+    delay_with_jitter,
+    human_mouse_nudge,
+    human_pause,
+    human_scroll,
+    human_type,
+    random_viewport,
+)
+from utils.location_resolver import (
+    SearchLocation,
+    geolocation_for_location,
+    resolve_search_location,
+)
 
 logger = get_logger("browser")
 
 CAPTCHA_ERROR_PREFIX = "GOOGLE_CAPTCHA"
 BROWSER_CLOSED_MARKER = "has been closed"
-
-
-def build_uule(location: str) -> str:
-    """
-    Encode a Google ``uule`` location parameter.
-
-    Canonical form used by SERP tools: w+CAIQICI + base64(length_byte + location).
-    Improves Local Pack geo accuracy vs IP-only / geolocation alone.
-    """
-    loc = (location or "").strip()
-    if not loc:
-        return ""
-    raw = bytes([len(loc)]) + loc.encode("utf-8")
-    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return "w+CAIQICI" + encoded
 
 
 class PlaywrightServiceError(Exception):
@@ -62,8 +60,9 @@ class PlaywrightService:
     - Pack-scoped parsing via ParserService
     """
 
-    def __init__(self, parser: ParserService | None = None) -> None:
+    def __init__(self, parser: ParserService | None = None, worker_id: int = 0) -> None:
         self._parser = parser or ParserService()
+        self._worker_id = worker_id
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
@@ -72,9 +71,10 @@ class PlaywrightService:
         self._started = False
         self._searches_done = 0
         self._captcha_streak = 0
-        self._profile_dir = Config.BASE_DIR / ".browser_profile"
+        self._profile_dir = Config.BASE_DIR / ".browser_profile" / f"worker_{worker_id}"
         self._storage_state_path = self._profile_dir / "storage_state.json"
-        self._uule = build_uule(Config.GOOGLE_UULE_LOCATION)
+        self._current_location: SearchLocation | None = None
+        self._captcha_solver = CaptchaSolver()
 
     @property
     def is_started(self) -> bool:
@@ -97,8 +97,9 @@ class PlaywrightService:
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-infobars",
-                    "--headless=new",
                 ]
+                if Config.PLAYWRIGHT_HEADLESS:
+                    launch_args.append("--headless=new")
                 launch_kwargs: dict[str, Any] = {
                     "headless": Config.PLAYWRIGHT_HEADLESS,
                     "slow_mo": Config.PLAYWRIGHT_SLOW_MO_MS,
@@ -118,13 +119,11 @@ class PlaywrightService:
                     "user_agent": Config.USER_AGENT,
                     "locale": Config.GOOGLE_LOCALE,
                     "timezone_id": Config.TIMEZONE_ID,
-                    "geolocation": {
-                        "latitude": Config.GEO_LATITUDE,
-                        "longitude": Config.GEO_LONGITUDE,
-                        "accuracy": Config.GEO_ACCURACY,
-                    },
+                    "geolocation": geolocation_for_location(
+                        resolve_search_location("Sydney", locality="Sydney")
+                    ),
                     "permissions": ["geolocation"],
-                    "viewport": {"width": 1366, "height": 900},
+                    "viewport": random_viewport(),
                     "java_script_enabled": True,
                     "color_scheme": "light",
                     "extra_http_headers": {"Accept-Language": "en-AU,en;q=0.9"},
@@ -148,9 +147,10 @@ class PlaywrightService:
                 self._warmup()
                 self._persist_storage()
                 logger.info(
-                    "Browser session ready (gl=%s, uule=%s).",
+                    "Browser session ready (worker=%s, gl=%s, location_mode=%s).",
+                    self._worker_id,
                     Config.GOOGLE_GL,
-                    "yes" if self._uule else "no",
+                    Config.LOCATION_MODE,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to start Playwright: %s", exc)
@@ -161,6 +161,16 @@ class PlaywrightService:
         with self._lock:
             self._persist_storage()
             self._shutdown_unlocked()
+
+    def reset_blocked_session(self) -> None:
+        """Restart without keeping storage from a Google block/interstitial."""
+        with self._lock:
+            self._shutdown_unlocked()
+            try:
+                self._storage_state_path.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not remove blocked storage state: %s", exc)
+        self.start()
 
     def ensure_ready(self) -> None:
         with self._lock:
@@ -177,13 +187,36 @@ class PlaywrightService:
     def release_context(self, context: Any = None) -> None:
         return
 
-    def search_keyword(self, keyword: str, context: Any | None = None) -> SearchResult:
+    def search_keyword(
+        self,
+        keyword: str,
+        context: Any | None = None,
+        *,
+        locality: str | None = None,
+    ) -> SearchResult:
         del context
         with self._lock:
             try:
                 self.ensure_ready()
                 assert self._page is not None
                 page = self._page
+                location = resolve_search_location(keyword, locality=locality)
+                self._current_location = location
+
+                if self._context is not None:
+                    try:
+                        geo = geolocation_for_location(location)
+                        self._context.set_geolocation(geo)
+                        page.set_viewport_size(random_viewport())
+                        logger.info(
+                            "Location for '%s': %s (%s) geo=%s",
+                            keyword,
+                            location.locality,
+                            location.source,
+                            geo,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Failed to update geolocation: %s", exc)
 
                 if self._searches_done > 0:
                     base = Config.REQUEST_DELAY_SECONDS
@@ -191,24 +224,52 @@ class PlaywrightService:
                         base = max(base, min(8.0, Config.CAPTCHA_BACKOFF_SECONDS * 0.5))
                     delay_with_jitter(base, Config.DELAY_JITTER_RATIO)
 
-                logger.info("Searching: %s", keyword)
+                logger.info("Searching keyword: %s", keyword)
                 every_n = max(1, Config.HUMAN_LIKE_EVERY_N)
                 if Config.HUMAN_LIKE_SEARCH and self._searches_done % every_n == 0:
-                    self._human_search(page, keyword)
+                    self._human_search(page, keyword, location)
                 else:
-                    self._direct_search(page, keyword)
+                    self._direct_search(page, keyword, location)
 
                 blocked = self._detect_block(page)
                 if blocked:
-                    self._captcha_streak += 1
-                    logger.error(
-                        "Google block for '%s' (streak=%s)",
-                        keyword,
-                        self._captcha_streak,
-                    )
-                    return SearchResult(
-                        keyword=keyword, parse_result=None, error=blocked, captcha=True
-                    )
+                    if Config.CAPTCHA_AUTO_SOLVE:
+                        if self._auto_solve_captcha(page):
+                            logger.info(
+                                "Worker %s: CAPTCHA auto-solved for '%s'.",
+                                self._worker_id,
+                                keyword,
+                            )
+                            blocked = None
+                    if blocked and Config.CAPTCHA_MANUAL_WAIT and not Config.PLAYWRIGHT_HEADLESS:
+                        logger.warning(
+                            "Worker %s: CAPTCHA detected for '%s' — solve it in the "
+                            "browser window (waiting up to %ss).",
+                            self._worker_id,
+                            keyword,
+                            Config.CAPTCHA_MANUAL_WAIT_SECONDS,
+                        )
+                        if self._wait_for_captcha_clear(page):
+                            logger.info(
+                                "Worker %s: CAPTCHA cleared for '%s' — continuing.",
+                                self._worker_id,
+                                keyword,
+                            )
+                            blocked = None
+                    if blocked:
+                        self._captcha_streak += 1
+                        logger.error(
+                            "Google block for '%s' (worker=%s, streak=%s)",
+                            keyword,
+                            self._worker_id,
+                            self._captcha_streak,
+                        )
+                        return SearchResult(
+                            keyword=keyword,
+                            parse_result=None,
+                            error=blocked,
+                            captcha=True,
+                        )
 
                 self._captcha_streak = 0
                 # Brief settle for late Local Pack hydration (keep short for throughput)
@@ -221,6 +282,9 @@ class PlaywrightService:
                 except Exception:  # noqa: BLE001
                     pass
                 parse_result = self._parser.parse_from_page(page)
+                if parse_result.details is not None:
+                    parse_result.details["search_location"] = location.uule_location
+                    parse_result.details["location_source"] = location.source
                 self._searches_done += 1
                 if self._searches_done % 20 == 0:
                     self._persist_storage()
@@ -234,20 +298,32 @@ class PlaywrightService:
                     self._mark_dead()
                 return SearchResult(keyword=keyword, parse_result=None, error=message)
 
-    def search_with_retries(self, keyword: str, context: Any | None = None) -> SearchResult:
+    def search_with_retries(
+        self,
+        keyword: str,
+        context: Any | None = None,
+        *,
+        locality: str | None = None,
+    ) -> SearchResult:
         last: SearchResult | None = None
         attempts = max(1, Config.MAX_RETRIES + 1)
         for attempt in range(1, attempts + 1):
-            result = self.search_keyword(keyword, context=context)
+            result = self.search_keyword(keyword, context=context, locality=locality)
             result.attempts = attempt
             if result.error is None and result.parse_result is not None:
                 return result
             last = result
             if result.captcha:
-                if attempt < attempts:
-                    time.sleep(min(4.0, Config.CAPTCHA_BACKOFF_SECONDS * 0.25))
-                    continue
-                break
+                if Config.CAPTCHA_MANUAL_WAIT and not Config.PLAYWRIGHT_HEADLESS:
+                    if attempt < attempts:
+                        delay_with_jitter(Config.RETRY_DELAY_SECONDS, 0.25)
+                        continue
+                logger.warning(
+                    "CAPTCHA for '%s' (worker=%s) — no more retries in this browser.",
+                    keyword,
+                    self._worker_id,
+                )
+                return result
             if attempt < attempts:
                 if result.error and BROWSER_CLOSED_MARKER in result.error.lower():
                     try:
@@ -279,8 +355,13 @@ class PlaywrightService:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _direct_search(self, page: Any, keyword: str) -> None:
-        page.goto(self._build_search_url(keyword), wait_until="domcontentloaded")
+    def _direct_search(
+        self, page: Any, keyword: str, location: SearchLocation
+    ) -> None:
+        page.goto(
+            self._build_search_url(keyword, location),
+            wait_until="domcontentloaded",
+        )
         try:
             page.wait_for_selector(
                 "#search, #rso, div.VkpGBb, #lu_map, #center_col, div.rllt__details",
@@ -290,11 +371,13 @@ class PlaywrightService:
             pass
         self._dismiss_consent(page)
 
-    def _human_search(self, page: Any, keyword: str) -> None:
+    def _human_search(
+        self, page: Any, keyword: str, location: SearchLocation
+    ) -> None:
         try:
             if "google." not in (page.url or "").lower() or "/search" in (page.url or ""):
                 page.goto("https://www.google.com.au/", wait_until="domcontentloaded")
-                human_pause(0.15, 0.35)
+                human_pause(0.25, 0.45)
                 self._dismiss_consent(page)
             selector = None
             for cand in ("textarea[name='q']", "input[name='q']"):
@@ -302,24 +385,34 @@ class PlaywrightService:
                 if loc.count() > 0 and loc.is_visible(timeout=500):
                     selector = cand
                     break
-            if not selector:
-                self._direct_search(page, keyword)
-                return
-            loc = page.locator(selector).first
-            loc.click(timeout=2500)
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
-            loc.type(keyword, delay=random.randint(18, 40))
-            page.keyboard.press("Enter")
-            try:
-                page.wait_for_selector(
-                    "#search, #rso, div.VkpGBb, #lu_map, a[data-cid]", timeout=6000
+            if selector:
+                human_mouse_nudge(page)
+                human_type(page, selector, keyword)
+                page.keyboard.press("Enter")
+                human_pause(0.35, 0.75)
+                try:
+                    page.wait_for_selector(
+                        "#search, #rso, div.VkpGBb, #lu_map, a[data-cid]", timeout=9000
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                human_scroll(page)
+                # Re-apply geo bias — human typing alone does not set uule.
+                page.goto(
+                    self._build_search_url(keyword, location),
+                    wait_until="domcontentloaded",
                 )
-            except Exception:  # noqa: BLE001
-                pass
+                try:
+                    page.wait_for_selector(
+                        "#search, #rso, div.VkpGBb, #lu_map, a[data-cid]", timeout=9000
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            self._direct_search(page, keyword, location)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Human search fallback: %s", exc)
-            self._direct_search(page, keyword)
+            self._direct_search(page, keyword, location)
 
     def _dismiss_consent(self, page: Any) -> None:
         for selector in (
@@ -424,16 +517,37 @@ class PlaywrightService:
             )
         return None
 
-    def _build_search_url(self, keyword: str) -> str:
+    def _wait_for_captcha_clear(self, page: Any) -> bool:
+        """Poll until the user solves CAPTCHA in the visible browser window."""
+        deadline = time.monotonic() + max(10.0, float(Config.CAPTCHA_MANUAL_WAIT_SECONDS))
+        while time.monotonic() < deadline:
+            if not self._detect_block(page):
+                return True
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:  # noqa: BLE001
+                time.sleep(2)
+        return False
+
+    def _auto_solve_captcha(self, page: Any) -> bool:
+        """Free browser-only CAPTCHA handling — no API keys."""
+        solver = FreeCaptchaSolver(worker_id=self._worker_id)
+        if not solver.enabled:
+            return False
+        return solver.solve(page, is_blocked=lambda: bool(self._detect_block(page)))
+
+    def _build_search_url(self, keyword: str, location: SearchLocation) -> str:
         params = {
             "q": keyword,
             "hl": Config.GOOGLE_HL,
             "gl": Config.GOOGLE_GL,
             "pws": "0",
             "num": "10",
+            "tbs": "li:1",  # local search bias
         }
-        if self._uule:
-            params["uule"] = self._uule
+        uule = location.uule
+        if uule:
+            params["uule"] = uule
         return f"{Config.GOOGLE_SEARCH_URL}?{urlencode(params)}"
 
     def _friendly_error(self, exc: Exception) -> str:

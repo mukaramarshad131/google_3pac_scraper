@@ -9,7 +9,7 @@ Upload an `.xlsx` file → process every keyword with Playwright → write resul
 ## Features
 
 - Drag-and-drop Excel upload with keyword column auto-detection
-- Playwright-powered Google SERP inspection
+- API-first local search providers with Playwright browser fallback
 - Dedicated Local Pack parser (maintainable selector layer)
 - OpenPyXL engine that preserves worksheets/formatting and appends result columns
 - Queue with Pending / Running / Completed / Failed / Skipped / Retrying states
@@ -41,6 +41,7 @@ Utilities (constants, helpers, validators)
 | `services/queue_service.py` | Job orchestration, pause/resume/cancel |
 | `services/excel_service.py` | Workbook I/O and incremental writes |
 | `services/playwright_service.py` | Browser lifecycle and navigation |
+| `services/browser_engine.py` | Optional JS-rendering browser engines for fallback workflows |
 | `services/parser_service.py` | Local Pack detection from SERP DOM/HTML |
 | `services/checkpoint_service.py` | Crash-safe resume snapshots |
 | `services/progress_service.py` | Live statistics for the UI |
@@ -189,6 +190,24 @@ playwright install chromium
 playwright install-deps   # Linux only, when system libs are missing
 ```
 
+### Browser rendering fallback
+
+For non-Google pages that require JavaScript rendering, `services/browser_engine.py`
+provides a small browser-only interface with Playwright by default and optional
+Selenium support. It keeps cookies in a persistent browser profile and exposes
+normal page-loading timeouts without fingerprint spoofing or CAPTCHA bypassing.
+
+```powershell
+python examples/browser_engine_example.py --engine playwright
+```
+
+Selenium is optional and not installed by default:
+
+```powershell
+pip install selenium
+python examples/browser_engine_example.py --engine selenium
+```
+
 ---
 
 ## Usage workflow
@@ -243,8 +262,12 @@ All settings load from environment variables / `.env` via `config.py`.
 |---|---|---|
 | `WORKER_COUNT` | `1` | Parallel Playwright workers (each owns a browser) |
 | `CHECKPOINT_INTERVAL` | `25` | Save workbook + checkpoint every N rows |
-| `MAX_RETRIES` | `2` | Retries per keyword after failures |
-| `REQUEST_DELAY_SECONDS` | `0.8` | Delay between searches |
+| `SCRAPE_PROVIDER` | `auto` | Uses SerpAPI or Places API when keys exist, otherwise Playwright |
+| `MAX_RETRIES` | `2` | Retries per keyword after transient failures |
+| `REQUEST_DELAY_SECONDS` | `20.0` | Free browser-mode delay between searches |
+| `CAPTCHA_BACKOFF_SECONDS` | `1800.0` | Free browser-mode wait before retrying after Google block pages |
+| `CAPTCHA_STOP_AFTER_STREAK` | `2` | Pauses the job after repeated CAPTCHA pages so it can resume later |
+| `GOOGLE_UULE_LOCATIONS` | empty | Optional `|`-separated Google location biases rotated per keyword |
 | `PLAYWRIGHT_HEADLESS` | `true` | Headless Chromium |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `MAX_CONTENT_LENGTH` | `200MB` | Upload size limit |
@@ -270,6 +293,9 @@ Processing continues from the first incomplete keyword row.
 ## Performance notes
 
 - Prefer `WORKER_COUNT=1` for Google rate-limit friendliness; raise carefully.
+- Fully free browser mode is intentionally slow. With the default 20s search delay plus 5-15 minute pauses every 8-12 keywords, 5,000 keywords can take multiple days.
+- There is no free, unlimited, CAPTCHA-free Google Local Pack endpoint. The app retries, backs off, clears challenged browser storage, and resumes from checkpoints instead of bypassing CAPTCHA.
+- If Google shows repeated CAPTCHA pages, the job pauses after `CAPTCHA_STOP_AFTER_STREAK` hits. Wait a few hours, then resume from the checkpoint.
 - Workbook is opened once and saved incrementally — avoids full rewrites every row.
 - Already-completed checkpoint rows are skipped.
 - Empty keyword cells are skipped without browser navigation.
@@ -301,7 +327,7 @@ Every entry includes a timestamp. The progress UI also streams an in-memory ring
 | Upload rejected | Use `.xlsx` only (not `.xls`/CSV); check size limit |
 | Keyword column not detected | Select the column manually on the dashboard |
 | Navigation timeouts | Increase `PLAYWRIGHT_NAVIGATION_TIMEOUT_MS`; check network / VPN |
-| Google consent / captcha pages | Run headed (`PLAYWRIGHT_HEADLESS=false`), complete consent once, adjust locale (`GOOGLE_GL` / `GOOGLE_HL`) |
+| Google consent / captcha pages | Prefer `SCRAPE_PROVIDER=auto` with `SERPAPI_KEY` or `GOOGLE_PLACES_API_KEY`; browser mode backs off, clears challenged storage, and retries |
 | Job not resuming | Confirm `checkpoints/*.json` and `output/*.xlsx` still exist |
 | UI frozen perception | Processing is backgrounded — open `/progress` and watch `/api/progress` |
 | Multiple Gunicorn workers break state | Run a single process; scale with `WORKER_COUNT` |

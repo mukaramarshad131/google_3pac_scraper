@@ -101,6 +101,10 @@ def _clean_names(names: list[str] | None) -> list[str]:
             continue
         if key in {"sponsored", "ad", "ads", "map", "directions", "website", "call"}:
             continue
+        if name.startswith(('"', "'", "“", "”")) and len(name) > 12:
+            continue
+        if re.search(r"\b(reviews?|ratings?|stars?)\b", name, re.I):
+            continue
         seen.add(key)
         cleaned.append(name)
         if len(cleaned) >= 10:

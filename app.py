@@ -105,11 +105,37 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    import subprocess
+    import threading
+    import webbrowser
+
     _check_playwright()
+
+    # Stop leftover servers from earlier runs (common cause of localhost hanging).
+    cleanup = Config.BASE_DIR / "scripts" / "kill_stale_server.py"
+    if cleanup.exists():
+        subprocess.run(
+            [sys.executable, str(cleanup)],
+            check=False,
+            env={**os.environ, "PORT": str(Config.PORT)},
+        )
+
     get_logger("app").info(
         "Starting server on %s:%s (debug=%s)",
         Config.HOST,
         Config.PORT,
         Config.DEBUG,
     )
+
+    def _open_browser() -> None:
+        host = Config.HOST
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        url = f"http://{host}:{Config.PORT}/"
+        get_logger("app").info("Opening browser at %s", url)
+        webbrowser.open(url)
+
+    if Config.OPEN_BROWSER:
+        threading.Timer(1.5, _open_browser).start()
+
     app.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG, threaded=True)

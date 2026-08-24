@@ -60,10 +60,15 @@ class BrowserPool:
             self._provider.ensure_ready()
             self._started = True
 
-    def recycle(self) -> None:
-        """Stop + start to clear sticky CAPTCHA / session state."""
+    def recycle(self, *, clear_storage: bool = False) -> None:
+        """Stop + start the provider, optionally clearing blocked browser state."""
         with self._lock:
             logger.info("Recycling browser pool session.")
+            if clear_storage and hasattr(self._provider, "reset_blocked_session"):
+                self._provider.reset_blocked_session()
+                self._started = True
+                self._searches = 0
+                return
             try:
                 self._provider.stop()
             except Exception as exc:  # noqa: BLE001
@@ -72,11 +77,11 @@ class BrowserPool:
             self._started = True
             self._searches = 0
 
-    def search(self, keyword: str) -> SearchResult:
+    def search(self, keyword: str, *, locality: str | None = None) -> SearchResult:
         """Thread-safe search through the shared provider/browser."""
         with self._lock:
             self._provider.ensure_ready()
-            result = self._provider.search_with_retries(keyword)
+            result = self._provider.search_with_retries(keyword, locality=locality)
             self._searches += 1
             return result
 

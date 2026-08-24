@@ -5,6 +5,17 @@ from __future__ import annotations
 from config import Config
 
 
+def extract_locality(raw_keyword: str) -> str:
+    """Return suburb/locality text before ``KEYWORD_SUFFIX`` is applied."""
+    text = " ".join(str(raw_keyword or "").split()).strip()
+    if not text:
+        return ""
+    suffix = (Config.KEYWORD_SUFFIX or "").strip()
+    if suffix and text.casefold().endswith(suffix.casefold()):
+        return text[: -len(suffix)].strip()
+    return text
+
+
 def build_search_query(raw_keyword: str) -> str:
     """
     Build the Google query from an Excel cell.

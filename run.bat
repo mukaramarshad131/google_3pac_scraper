@@ -1,5 +1,7 @@
 @echo off
 cd /d "%~dp0"
+echo Clearing stale Google 3PAC scraper servers on port 5000...
+".venv\Scripts\python.exe" scripts\kill_stale_server.py 2>nul
 if exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" app.py
 ) else (

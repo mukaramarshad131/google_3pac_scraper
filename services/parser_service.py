@@ -18,6 +18,7 @@ _EXTRACT_LOCAL_PACK_JS = r"""
 () => {
   const clean = (t) => (t || "").replace(/\s+/g, " ").trim();
   const ignore = /^(sponsored|ad|ads|results|map|directions|website|call|hours|open|closed|more places|view all|see more|local results|places)$/i;
+  const isReviewSnippet = (name) => /^["'“”].{12,}/.test(name) || /\b(reviews?|ratings?|stars?)\b/i.test(name);
   const seen = new Set();
   const names = [];
 
@@ -25,6 +26,7 @@ _EXTRACT_LOCAL_PACK_JS = r"""
     const name = clean(raw);
     if (!name || name.length < 2 || name.length > 120) return;
     if (ignore.test(name)) return;
+    if (isReviewSnippet(name)) return;
     if (/^\d+(\.\d+)?$/.test(name)) return;
     if (/^\d+(\.\d+)?\s*\(/i.test(name)) return;
     if (/^\d+\s*(reviews?|ratings?)$/i.test(name)) return;
@@ -219,16 +221,76 @@ class ParserService:
     def parse_html(self, html: str) -> LocalPackParseResult:
         """Fallback HTML-string parser for offline / test usage."""
         names: list[str] = []
-        for pattern in (
-            r'data-cid="[^"]+"[^>]*>[\s\S]*?role="heading"[^>]*>([^<]{2,80})<',
-            r'class="[^"]*(?:qBF1Pd|dbg0pd)[^"]*"[^>]*>([^<]{2,80})<',
-        ):
-            for match in re.finditer(pattern, html, flags=re.IGNORECASE):
-                name = re.sub(r"\s+", " ", match.group(1)).strip()
-                if name and name.lower() not in {n.lower() for n in names}:
-                    names.append(name)
+        try:
+            from bs4 import BeautifulSoup
+        except ImportError:
+            BeautifulSoup = None  # type: ignore[assignment]
+
+        if BeautifulSoup is not None:
+            try:
+                try:
+                    soup = BeautifulSoup(html, "lxml")
+                except Exception:
+                    soup = BeautifulSoup(html, "html.parser")
+                pack_roots = soup.select(
+                    "div.VkpGBb, div[data-local-attribute], div.rllt__details, div.cXedhc, g-card.ifM9O, div.Nv2PK, div.QNyqLb"
+                )
+                name_selectors = [
+                    "div[role='heading']",
+                    ".qBF1Pd",
+                    "span.OSrXXb",
+                    ".OSrXXb",
+                    "div.dbg0pd",
+                    "a.vwVdIc div[role='heading']",
+                    "a[data-cid] .OSrXXb",
+                    "a[data-cid] div[role='heading']",
+                ]
+                for root in pack_roots:
+                    for selector in name_selectors:
+                        for element in root.select(selector):
+                            text = (element.get_text() or "").strip()
+                            text = re.sub(r"\s+", " ", text)
+                            if text and text.lower() not in {n.lower() for n in names}:
+                                names.append(text)
+                                if len(names) >= 3:
+                                    break
+                        if len(names) >= 3:
+                            break
+                    if len(names) >= 3:
+                        break
+                if not names:
+                    for element in soup.select("a.rllt__link, div.rllt__details"):
+                        heading = element.select_one("div[role='heading'], .OSrXXb, .qBF1Pd")
+                        if heading:
+                            text = re.sub(r"\s+", " ", (heading.get_text() or "").strip())
+                            if text and text.lower() not in {n.lower() for n in names}:
+                                names.append(text)
+                                if len(names) >= 3:
+                                    break
+                        elif element.has_attr("aria-label"):
+                            label = element["aria-label"].split("|", 1)[0]
+                            text = re.sub(r"\s+", " ", label.strip())
+                            if text and text.lower() not in {n.lower() for n in names}:
+                                names.append(text)
+                                if len(names) >= 3:
+                                    break
+            except Exception:
+                names = []
+
+        if not names:
+            for pattern in (
+                r'data-cid="[^"]+"[^>]*>[\s\S]*?role="heading"[^>]*>([^<]{2,80})<',
+                r'class="[^"]*(?:qBF1Pd|dbg0pd)[^"]*"[^>]*>([^<]{2,80})<',
+            ):
+                for match in re.finditer(pattern, html, flags=re.IGNORECASE):
+                    name = re.sub(r"\s+", " ", match.group(1)).strip()
+                    if name and name.lower() not in {n.lower() for n in names}:
+                        names.append(name)
+                    if len(names) >= 3:
+                        break
                 if len(names) >= 3:
                     break
+
         names = names[:3]
         found = len(names) > 0
         return LocalPackParseResult(
